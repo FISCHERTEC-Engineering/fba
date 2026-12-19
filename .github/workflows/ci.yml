@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   verify:
+    needs: dependency-audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -19,10 +20,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - run: npm ci
+      - run: python3 -I scripts/security/dependency_preflight.py npm && npm ci
       - run: npm test
       - run: npm run build
-      - run: npx tsc --noEmit
+      - run: ./node_modules/.bin/tsc --noEmit
 
   dependency-audit:
     runs-on: ubuntu-latest
@@ -35,7 +36,7 @@ jobs:
           node-version: 22
           cache: npm
       - name: Audit all locked production and development dependencies
-        run: npm audit --audit-level=high
+        run: python3 -I scripts/security/dependency_preflight.py npm && npm audit --ignore-scripts --package-lock-only --include=dev --audit-level=high
 
   secret-patterns:
     runs-on: ubuntu-latest
@@ -52,6 +53,7 @@ jobs:
         run: python3 scripts/secret_history_scan.py
 
   db-authorization-integration:
+    needs: dependency-audit
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -79,9 +81,9 @@ jobs:
           node-version: '22'
           cache: npm
       - name: Install exact locked dependencies
-        run: npm ci
+        run: python3 -I scripts/security/dependency_preflight.py npm && npm ci
       - name: Apply real Prisma migrations to fresh ephemeral PostgreSQL
-        run: npx prisma migrate deploy
+        run: ./node_modules/.bin/prisma migrate deploy
       - name: Prove user/wallet isolation, rejected writes, invitation rollback and session invalidation
         run: npm exec --yes --package=tsx@4.20.6 -- tsx --test tests/integration/database-authorization.test.ts
       - name: Test migration upgrade with existing synthetic data
@@ -97,8 +99,8 @@ jobs:
           INSERT INTO "Voucher" ("id", "userId", "merchantName", "title", "kind", "updatedAt")
           VALUES ('upgrade-voucher', 'upgrade-user', 'fixture', 'existing voucher', 'VALUE', CURRENT_TIMESTAMP);
           SQL
-          DATABASE_URL="$UPGRADE_DATABASE_URL" npx prisma migrate resolve --applied 20260904193000_init
-          DATABASE_URL="$UPGRADE_DATABASE_URL" npx prisma migrate deploy
+          DATABASE_URL="$UPGRADE_DATABASE_URL" ./node_modules/.bin/prisma migrate resolve --applied 20260904193000_init
+          DATABASE_URL="$UPGRADE_DATABASE_URL" ./node_modules/.bin/prisma migrate deploy
           result=$(docker exec "$PG_CONTAINER" psql -At -U fba_ci -d fba_ci_upgrade -c 'SELECT "userId" || chr(124) || "title" FROM "Voucher" WHERE id = '\''upgrade-voucher'\''')
           test "$result" = 'upgrade-user|existing voucher'
       - name: Test failed migration recovery on isolated database
@@ -117,19 +119,19 @@ jobs:
           temp_prisma=$(mktemp -d)
           trap 'rm -rf "$temp_prisma"' EXIT
           cp -R prisma/. "$temp_prisma/"
-          DATABASE_URL="$RECOVERY_DATABASE_URL" npx prisma migrate resolve --schema "$temp_prisma/schema.prisma" --applied 20260904193000_init
+          DATABASE_URL="$RECOVERY_DATABASE_URL" ./node_modules/.bin/prisma migrate resolve --schema "$temp_prisma/schema.prisma" --applied 20260904193000_init
           migration="$temp_prisma/migrations/20260904200000_notifications/migration.sql"
           cp "$migration" "$temp_prisma/original.sql"
           { printf 'CREATE TABLE recovery_partial_fixture (id integer);\nSELECT 1 / 0;\n'; cat "$temp_prisma/original.sql"; } > "$migration"
-          if DATABASE_URL="$RECOVERY_DATABASE_URL" npx prisma migrate deploy --schema "$temp_prisma/schema.prisma"; then
+          if DATABASE_URL="$RECOVERY_DATABASE_URL" ./node_modules/.bin/prisma migrate deploy --schema "$temp_prisma/schema.prisma"; then
             echo 'Expected injected migration failure' >&2
             exit 1
           fi
           partial=$(docker exec "$PG_CONTAINER" psql -At -U fba_ci -d fba_ci_recovery -c "SELECT to_regclass('public.recovery_partial_fixture') IS NOT NULL")
           test "$partial" = 'f'
-          DATABASE_URL="$RECOVERY_DATABASE_URL" npx prisma migrate resolve --schema "$temp_prisma/schema.prisma" --rolled-back 20260904200000_notifications
+          DATABASE_URL="$RECOVERY_DATABASE_URL" ./node_modules/.bin/prisma migrate resolve --schema "$temp_prisma/schema.prisma" --rolled-back 20260904200000_notifications
           cp "$temp_prisma/original.sql" "$migration"
-          DATABASE_URL="$RECOVERY_DATABASE_URL" npx prisma migrate deploy --schema "$temp_prisma/schema.prisma"
+          DATABASE_URL="$RECOVERY_DATABASE_URL" ./node_modules/.bin/prisma migrate deploy --schema "$temp_prisma/schema.prisma"
           result=$(docker exec "$PG_CONTAINER" psql -At -U fba_ci -d fba_ci_recovery -c 'SELECT "userId" || chr(124) || "title" FROM "Voucher" WHERE id = '\''recovery-voucher'\''')
           test "$result" = 'recovery-user|preserve during recovery'
       - name: Restore isolated recovery database and validate integrity
